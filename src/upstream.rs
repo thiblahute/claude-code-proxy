@@ -36,9 +36,9 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// this the stream is passed through untouched.
 const MAX_SSE_LOOKAHEAD: usize = 1 << 20;
 
-/// Names an upstream may not take: the selector's backends and the prefix the
-/// opencode provider already claims.
-const RESERVED_NAMES: &[&str] = &["claude", "codex", "opencode-go"];
+/// Names an upstream may not take: the selector's backends and prefixes
+/// built-in providers already claim.
+const RESERVED_NAMES: &[&str] = &["antigravity", "claude", "codex", "opencode-go"];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -568,6 +568,7 @@ mod tests {
             "ig alia",
             "ig/alia",
             "ig_alia",
+            "antigravity",
             "claude",
             "codex",
             "kimi",
