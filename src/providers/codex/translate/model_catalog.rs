@@ -1,8 +1,12 @@
-//! Advisory model metadata from `$CODEX_HOME/models_cache.json` (default
-//! `~/.codex/models_cache.json`). No credentials are read and no network requests
-//! are made. Cache age, client version and provider identity do not establish
-//! authorization: the upstream still decides access. Compiled models remain the
-//! baseline even when this optional cache is absent or invalid.
+//! Advisory model metadata from two sources: the catalog the proxy fetches
+//! from the Codex backend itself (`model_refresh`, kept in memory) and
+//! `$CODEX_HOME/models_cache.json` (default `~/.codex/models_cache.json`), the
+//! Codex CLI's copy of the same listing. A fetched entry wins over the file's
+//! for the same slug; the file fills in when the fetch has not run or fails.
+//! Reading the file needs no credentials and makes no network request. Cache
+//! age, client version and provider identity do not establish authorization:
+//! the upstream still decides access. Compiled models remain the baseline even
+//! when both sources are absent or invalid.
 //!
 //! Snapshots are checked at most once per second and parsed only on metadata
 //! changes. Invalid or missing files clear the extension, not the baseline.
@@ -36,6 +40,11 @@ struct CacheFile {
 }
 
 #[derive(Deserialize)]
+struct CacheClientVersion {
+    client_version: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct CacheModel {
     slug: String,
     #[serde(default)]
@@ -58,9 +67,11 @@ struct CacheState {
     checked_at: Option<Instant>,
     key: Option<(SystemTime, u64)>,
     models: Vec<CatalogModel>,
+    client_version: Option<String>,
 }
 
 static CACHE: OnceLock<Mutex<CacheState>> = OnceLock::new();
+static REMOTE: OnceLock<Mutex<Vec<CatalogModel>>> = OnceLock::new();
 
 fn catalog_path() -> Option<PathBuf> {
     let home = std::env::var_os("CODEX_HOME").filter(|dir| !dir.is_empty());
@@ -136,6 +147,7 @@ impl CacheState {
             return self.models.clone();
         }
         self.key = None;
+        self.client_version = None;
         self.models = path
             .filter(|_| key.is_some())
             .and_then(|p| {
@@ -145,6 +157,7 @@ impl CacheState {
                     .read_to_end(&mut bytes)
                     .ok()?;
                 self.key = key;
+                self.client_version = parse_client_version(&bytes);
                 parse_catalog(&bytes)
             })
             .unwrap_or_default();
@@ -152,12 +165,73 @@ impl CacheState {
     }
 }
 
-pub fn catalog_models() -> Vec<CatalogModel> {
-    CACHE
+fn parse_client_version(bytes: &[u8]) -> Option<String> {
+    serde_json::from_slice::<CacheClientVersion>(bytes)
+        .ok()?
+        .client_version
+        .filter(|version| {
+            !version.is_empty()
+                && version.len() <= 64
+                && version
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'+'))
+        })
+}
+
+fn with_file_cache<T>(f: impl FnOnce(&mut CacheState) -> T) -> T {
+    let mut state = CACHE
         .get_or_init(|| Mutex::new(CacheState::default()))
         .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    f(&mut state)
+}
+
+fn remote_models() -> Vec<CatalogModel> {
+    REMOTE
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .load(catalog_path().as_deref(), Instant::now())
+        .clone()
+}
+
+/// Fetched entries first, then file entries for slugs the fetch did not list.
+fn merge(remote: Vec<CatalogModel>, file: Vec<CatalogModel>) -> Vec<CatalogModel> {
+    let mut seen: HashSet<String> = remote.iter().map(|model| model.slug.clone()).collect();
+    let mut out = remote;
+    out.extend(
+        file.into_iter()
+            .filter(|model| seen.insert(model.slug.clone())),
+    );
+    out
+}
+
+/// Replaces the fetched catalog with a backend `/models` response body. An
+/// unparseable body leaves the previous catalog in place and returns `None`;
+/// otherwise returns how many models were kept.
+pub fn set_remote_catalog(bytes: &[u8]) -> Option<usize> {
+    let models = parse_catalog(bytes)?;
+    let count = models.len();
+    *REMOTE
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = models;
+    Some(count)
+}
+
+/// The Codex CLI version recorded in its model cache, so a fetch asks the
+/// backend for the same listing the installed CLI sees.
+pub fn cached_client_version() -> Option<String> {
+    let path = catalog_path();
+    with_file_cache(|state| {
+        state.load(path.as_deref(), Instant::now());
+        state.client_version.clone()
+    })
+}
+
+pub fn catalog_models() -> Vec<CatalogModel> {
+    let path = catalog_path();
+    let file = with_file_cache(|state| state.load(path.as_deref(), Instant::now()));
+    merge(remote_models(), file)
 }
 
 pub fn catalog_model(slug: &str) -> Option<CatalogModel> {
@@ -228,6 +302,44 @@ mod tests {
         let many = serde_json::to_vec(&json!({"models":vec![json!({}); MAX_MODELS + 1]})).unwrap();
         assert!(parse_catalog(&many).is_none());
         assert_eq!(parse_catalog(b"{\"models\":[]}").unwrap(), vec![]);
+    }
+
+    #[test]
+    fn fetched_entries_win_and_file_fills_in() {
+        let remote = parse_catalog(
+            br#"{"models":[
+            {"slug":"gpt-new","supported_in_api":true,"visibility":"list"},
+            {"slug":"gpt-both","supported_in_api":true,"visibility":"hide"}
+        ]}"#,
+        )
+        .unwrap();
+        let file = parse_catalog(
+            br#"{"models":[
+            {"slug":"gpt-both","supported_in_api":true,"visibility":"list"},
+            {"slug":"gpt-old","supported_in_api":true,"visibility":"list"}
+        ]}"#,
+        )
+        .unwrap();
+        let merged = merge(remote, file);
+        let slugs: Vec<_> = merged.iter().map(|m| m.slug.as_str()).collect();
+        assert_eq!(slugs, ["gpt-new", "gpt-both", "gpt-old"]);
+        assert!(!merged[1].listed, "the fetched entry decides visibility");
+    }
+
+    #[test]
+    fn client_version_is_read_only_when_well_formed() {
+        assert_eq!(
+            parse_client_version(br#"{"client_version":"0.177.1","models":[]}"#).as_deref(),
+            Some("0.177.1")
+        );
+        for bytes in [
+            br#"{"models":[]}"#.as_slice(),
+            br#"{"client_version":"","models":[]}"#,
+            br#"{"client_version":"1.0&x=y","models":[]}"#,
+            br#"{"client_version":7,"models":[]}"#,
+        ] {
+            assert_eq!(parse_client_version(bytes), None);
+        }
     }
 
     #[test]

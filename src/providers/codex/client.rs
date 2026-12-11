@@ -297,6 +297,25 @@ fn header_value(name: &str, value: &str) -> Result<http::HeaderValue, CodexError
     })
 }
 
+/// The backend's model listing, the one the Codex CLI caches in
+/// `models_cache.json`: `{api_root}/models?client_version=..`.
+fn models_endpoint(base_url: &str, client_version: &str) -> String {
+    let base_url = base_url.trim_end_matches('/');
+    let api_root = base_url.strip_suffix("/responses").unwrap_or(base_url);
+    format!("{api_root}/models?client_version={client_version}")
+}
+
+fn models_fetch_error(status: u16, message: String) -> CodexError {
+    CodexError {
+        status,
+        message,
+        detail: None,
+        retry_after: None,
+        usage_limit: None,
+        origin: CodexErrorOrigin::Http,
+    }
+}
+
 fn search_endpoint(base_url: &str) -> String {
     let base_url = base_url.trim_end_matches('/');
     match base_url.strip_suffix("/responses") {
@@ -1098,6 +1117,75 @@ impl CodexHttpClient {
     ) -> Result<OwnerAwareCodexResponse, CodexError> {
         self.post_codex_with_transport(body, ctx, continuation, crate::config::codex_transport())
             .await
+    }
+
+    /// Fetches the backend's model catalog (the body of its `/models`
+    /// listing), refreshing the access token once on a 401.
+    pub async fn fetch_models(&self, client_version: &str) -> Result<Vec<u8>, CodexError> {
+        const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+        const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+        let url = models_endpoint(&self.base_url, client_version);
+        let mut auth = self.auth_manager.get_auth().await.map_err(|e| CodexError {
+            status: 401,
+            message: "Auth error".to_string(),
+            detail: Some(e.to_string()),
+            retry_after: None,
+            usage_limit: None,
+            origin: CodexErrorOrigin::Auth,
+        })?;
+        let mut auth_refresh_attempted = false;
+        loop {
+            let mut request = self
+                .client
+                .get(&url)
+                .header(http::header::ACCEPT, "application/json")
+                .header(
+                    http::header::AUTHORIZATION,
+                    format!("Bearer {}", auth.access),
+                )
+                .header(
+                    "originator",
+                    config::codex_originator(RESPONSES_LITE_ORIGINATOR),
+                );
+            if let Some(account_id) = auth.account_id.as_deref() {
+                request = request.header("ChatGPT-Account-Id", account_id);
+            }
+            let user_agent = config::codex_user_agent(RESPONSES_LITE_ORIGINATOR);
+            if !user_agent.is_empty() {
+                request = request.header(http::header::USER_AGENT, user_agent);
+            }
+            let response = tokio::time::timeout(FETCH_TIMEOUT, request.send())
+                .await
+                .map_err(|_| models_fetch_error(0, "Timed out fetching Codex models".into()))?
+                .map_err(|e| models_fetch_error(0, format!("Codex models network error: {e}")))?;
+            let status = response.status().as_u16();
+            if status == 401 && !auth_refresh_attempted {
+                auth_refresh_attempted = true;
+                auth = self
+                    .auth_manager
+                    .force_refresh(&auth.access)
+                    .await
+                    .map_err(auth_refresh_error)?;
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return Err(models_fetch_error(
+                    status,
+                    format!("Codex models request failed with status {status}"),
+                ));
+            }
+            let body = tokio::time::timeout(FETCH_TIMEOUT, response.bytes())
+                .await
+                .map_err(|_| models_fetch_error(0, "Timed out reading Codex models".into()))?
+                .map_err(|e| models_fetch_error(0, format!("Codex models read error: {e}")))?;
+            if body.len() > MAX_BODY_BYTES {
+                return Err(models_fetch_error(
+                    502,
+                    "Codex models listing too large".into(),
+                ));
+            }
+            return Ok(body.to_vec());
+        }
     }
 
     pub async fn post_search(
@@ -4847,6 +4935,45 @@ mod tests {
         server.await.unwrap();
         assert_eq!(response.status, 200);
         assert_eq!(response.body, b"data: keep\n\n");
+    }
+
+    #[test]
+    fn models_endpoint_sits_next_to_responses() {
+        assert_eq!(
+            models_endpoint("https://chatgpt.com/backend-api/codex/responses", "0.177.1"),
+            "https://chatgpt.com/backend-api/codex/models?client_version=0.177.1"
+        );
+        assert_eq!(
+            models_endpoint("http://127.0.0.1:9/codex/", "1.0"),
+            "http://127.0.0.1:9/codex/models?client_version=1.0"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_models_gets_the_backend_listing() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+            let headers = String::from_utf8_lossy(&request);
+            assert!(headers.starts_with("GET /models?client_version=0.177.1 HTTP/1.1"));
+            assert!(headers.contains("authorization: Bearer test"));
+            let response =
+                br#"{"models":[{"slug":"gpt-next","supported_in_api":true,"visibility":"list"}]}"#;
+            let response_headers = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                response.len()
+            );
+            stream.write_all(response_headers.as_bytes()).await.unwrap();
+            stream.write_all(response).await.unwrap();
+        });
+
+        let client = authenticated_http_test_client(format!("http://{addr}/responses"));
+        let body = client.fetch_models("0.177.1").await.unwrap();
+        server.await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["models"][0]["slug"], "gpt-next");
     }
 
     #[tokio::test]

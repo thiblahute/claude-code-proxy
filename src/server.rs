@@ -197,6 +197,8 @@ pub async fn serve_listener(
         ])),
     );
     let registry = Arc::new(Registry::with_default_alias());
+    // Lists new Codex models as soon as the backend ships them.
+    let model_refresh = crate::providers::codex::model_refresh::spawn();
     let app = app_with_monitor(registry.clone(), monitor);
     let served = axum::serve(
         listener,
@@ -204,6 +206,9 @@ pub async fn serve_listener(
     )
     .with_graceful_shutdown(shutdown)
     .await;
+    if let Some(task) = model_refresh {
+        task.abort();
+    }
     // Request futures/body-owned inference are already quiescent. Only bounded
     // credential maintenance may remain, and validated writes must be joined.
     let maintained = registry.finish_maintenance().await;
