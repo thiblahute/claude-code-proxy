@@ -730,6 +730,7 @@ pub struct AnthropicUpstream {
     base_url: Url,
     client: reqwest::Client,
     auth: UpstreamAuth,
+    roamgate_root: Option<std::path::PathBuf>,
 }
 
 /// The Claude passthrough is the `AnthropicUpstream` built by `from_base_url`.
@@ -745,6 +746,7 @@ impl AnthropicUpstream {
             base_url,
             client: build_client("Claude")?,
             auth: UpstreamAuth::Client,
+            roamgate_root: None,
         })
     }
 
@@ -757,7 +759,69 @@ impl AnthropicUpstream {
             base_url,
             client,
             auth: UpstreamAuth::ApiKey(key),
+            roamgate_root: None,
         })
+    }
+
+    pub fn with_roamgate(mut self, root: std::path::PathBuf) -> Result<Self, String> {
+        if !self.is_claude() {
+            return Err("Roamgate authentication is only available for the Claude backend".into());
+        }
+        if root.as_os_str().is_empty() {
+            return Err("Roamgate data directory must not be empty".into());
+        }
+        self.roamgate_root = Some(root);
+        Ok(self)
+    }
+
+    pub fn has_credentials(&self, headers: &HeaderMap) -> bool {
+        self.roamgate_root.is_some() || has_passthrough_credentials(headers)
+    }
+
+    async fn request_headers(&self, inbound: &HeaderMap) -> Result<HeaderMap, String> {
+        let mut headers = self.outbound_headers(inbound);
+        let Some(root) = &self.roamgate_root else {
+            return Ok(headers);
+        };
+        let real_credentials = [header::AUTHORIZATION.as_str(), "x-api-key"]
+            .iter()
+            .flat_map(|name| inbound.get_all(*name).iter())
+            .any(|value| {
+                value.to_str().map_or(true, |value| {
+                    !matches!(value, "" | "local-proxy" | "Bearer local-proxy")
+                })
+            });
+        if real_credentials {
+            return Ok(headers);
+        }
+        let token = roamgate_access_token(root).await?;
+        let mut bearer = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| "Roamgate Claude access token is not a valid header".to_string())?;
+        bearer.set_sensitive(true);
+        headers.remove(header::AUTHORIZATION);
+        headers.remove("x-api-key");
+        headers.insert(header::AUTHORIZATION, bearer);
+        let mut betas = headers
+            .get_all("anthropic-beta")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        if !betas.iter().any(|value| value == "oauth-2025-04-20") {
+            betas.push("oauth-2025-04-20".into());
+        }
+        headers.insert(
+            "anthropic-beta",
+            HeaderValue::from_str(&betas.join(","))
+                .map_err(|_| "Invalid Anthropic beta header".to_string())?,
+        );
+        headers
+            .entry("anthropic-version")
+            .or_insert(HeaderValue::from_static("2023-06-01"));
+        Ok(headers)
     }
 
     pub fn label(&self) -> &str {
@@ -816,6 +880,114 @@ impl AnthropicUpstream {
     }
 }
 
+async fn roamgate_access_token(root: &std::path::Path) -> Result<String, String> {
+    async fn read_json(path: &std::path::Path) -> Result<Value, String> {
+        let bytes = tokio::fs::read(path)
+            .await
+            .map_err(|_| "Cannot read Roamgate account state".to_string())?;
+        serde_json::from_slice(&bytes).map_err(|_| "Invalid Roamgate account state".to_string())
+    }
+    let own = read_json(&root.join("accounts/own.json")).await?;
+    let selected = own["claude"]["profile"]
+        .as_str()
+        .ok_or("Select a Claude account for your own sign-in in Roamgate first")?;
+    let settings = read_json(&root.join("settings.json")).await?;
+    let profile = settings["profiles"]["list"]
+        .as_array()
+        .and_then(|profiles| {
+            profiles.iter().find(|profile| {
+                profile["agent"] == "claude"
+                    && profile["name"]
+                        .as_str()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(selected))
+            })
+        });
+    let id = match profile {
+        Some(profile) => profile["account"]["id"]
+            .as_str()
+            .ok_or("Selected Roamgate profile is not an account")?,
+        None => selected,
+    };
+    let bytes = id.as_bytes();
+    if !(1..=40).contains(&bytes.len())
+        || !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        || !bytes.iter().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+        })
+    {
+        return Err("Invalid Roamgate account id".into());
+    }
+    let account_dir = root.join("accounts/claude").join(id);
+    let credentials_path = account_dir.join(".credentials.json");
+    let credentials = match tokio::fs::read(&credentials_path).await {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+            .map_err(|_| "Invalid Roamgate account credentials".to_string())?,
+        #[cfg(target_os = "macos")]
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            roamgate_keychain_credentials(&account_dir).await?
+        }
+        Err(_) => return Err("Cannot read Roamgate account credentials".into()),
+    };
+    let oauth = &credentials["claudeAiOauth"];
+    let now_ms = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+    if oauth["expiresAt"]
+        .as_i64()
+        .is_none_or(|expires| i128::from(expires) <= now_ms)
+    {
+        return Err(
+            "Roamgate Claude token expired; keep Roamgate running to refresh the account".into(),
+        );
+    }
+    oauth["accessToken"]
+        .as_str()
+        .filter(|token| !token.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "Roamgate Claude account has no access token".into())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn roamgate_keychain_service(account_dir: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(account_dir.to_string_lossy().as_bytes());
+    format!(
+        "Claude Code-credentials-{:02x}{:02x}{:02x}{:02x}",
+        hash[0], hash[1], hash[2], hash[3]
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+async fn read_roamgate_keychain(mut command: tokio::process::Command) -> Result<Value, String> {
+    command.kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(10), command.output())
+        .await
+        .map_err(|_| "Roamgate Claude Keychain read timed out".to_string())?
+        .map_err(|_| "Cannot run macOS Keychain reader".to_string())?;
+    if !output.status.success() {
+        return Err(match output.status.code() {
+            Some(44) => "Roamgate Claude account is not in the Keychain; check account sharing from the desktop",
+            _ => "Cannot access Roamgate Claude Keychain item; unlock the login Keychain and allow /usr/bin/security access",
+        }.into());
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|_| "Invalid Roamgate Claude Keychain credentials".to_string())
+}
+
+#[cfg(target_os = "macos")]
+async fn roamgate_keychain_credentials(account_dir: &std::path::Path) -> Result<Value, String> {
+    let account = std::env::var("USER")
+        .map_err(|_| "USER is required to read the Roamgate Claude Keychain item".to_string())?;
+    let mut command = tokio::process::Command::new("/usr/bin/security");
+    command.args([
+        "find-generic-password",
+        "-s",
+        &roamgate_keychain_service(account_dir),
+        "-a",
+        &account,
+        "-w",
+    ]);
+    read_roamgate_keychain(command).await
+}
+
 fn build_client(what: &str) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
@@ -862,8 +1034,11 @@ pub fn load_settings() -> Result<BackendSettings, String> {
         env_retry.as_deref(),
         file_failover.retry_codex_after_secs.as_ref(),
     )?;
-    let upstream =
+    let mut upstream =
         ClaudeUpstream::from_base_url(std::env::var("CCP_CLAUDE_BASE_URL").ok().as_deref())?;
+    if let Some(root) = crate::config::file_claude_roamgate_dir_in(&config_dir)? {
+        upstream = upstream.with_roamgate(root)?;
+    }
     let upstreams = crate::upstream::load(
         std::env::var_os("CCP_UPSTREAMS_FILE").as_deref(),
         crate::config::file_upstreams_in(&config_dir).as_ref(),
@@ -876,9 +1051,6 @@ pub fn load_settings() -> Result<BackendSettings, String> {
     })
 }
 
-/// Claude passthrough needs the caller's own credentials, either an
-/// `authorization` or an `x-api-key` header. The proxy never supplies a token
-/// of its own.
 /// Whether `model` names a Claude model: a `claude-*` id or one of Claude
 /// Code's short aliases, with an optional `[1m]` suffix. Only these follow the
 /// global backend; every other model goes to the provider that serves it, so a
@@ -1033,18 +1205,24 @@ pub async fn forward(
     } else {
         MESSAGES_PATH
     };
-    if upstream.is_claude() && !has_passthrough_credentials(request.headers) {
+    if upstream.is_claude() && !upstream.has_credentials(request.headers) {
         return json_error(
             StatusCode::UNAUTHORIZED,
             "authentication_error",
             "Claude passthrough needs the authorization or x-api-key header Claude Code sends; none was received",
         );
     }
+    let headers = match upstream.request_headers(request.headers).await {
+        Ok(headers) => headers,
+        Err(message) => {
+            return json_error(StatusCode::UNAUTHORIZED, "authentication_error", message);
+        }
+    };
     let started_at = Instant::now();
     let sent = upstream
         .client
         .post(upstream.endpoint_url(path, request.query))
-        .headers(upstream.outbound_headers(request.headers))
+        .headers(headers)
         .body(request.body)
         .send()
         .await;
@@ -1493,6 +1671,49 @@ pub fn control_router(selector: Arc<BackendSelector>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roamgate_keychain_matches_shared_mac_account() {
+        assert_eq!(
+            roamgate_keychain_service(std::path::Path::new(
+                "/Users/thiblahute/.config/roamgate/accounts/claude/perso"
+            )),
+            "Claude Code-credentials-1d7f3c62"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn roamgate_keychain_reads_json_and_redacts_failures() {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "printf '%s' '{\"claudeAiOauth\":{\"accessToken\":\"test-token\"}}'",
+        ]);
+        assert_eq!(
+            read_roamgate_keychain(command).await.unwrap()["claudeAiOauth"]["accessToken"],
+            "test-token"
+        );
+        for (code, expected) in [
+            (44, "not in the Keychain"),
+            (36, "unlock the login Keychain"),
+        ] {
+            let mut command = tokio::process::Command::new("/bin/sh");
+            command.args([
+                "-c",
+                &format!("printf secret-token; printf secret-token >&2; exit {code}"),
+            ]);
+            let error = read_roamgate_keychain(command).await.unwrap_err();
+            assert!(error.contains(expected));
+            assert!(!error.contains("secret-token"));
+        }
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args(["-c", "printf secret-token"]);
+        assert_eq!(
+            read_roamgate_keychain(command).await.unwrap_err(),
+            "Invalid Roamgate Claude Keychain credentials"
+        );
+    }
 
     const T0: &str = "2026-11-16T10:00:00Z";
     const T1: &str = "2026-11-16T10:05:00Z";

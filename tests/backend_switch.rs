@@ -1228,3 +1228,254 @@ async fn non_claude_model_429_does_not_fail_over_to_claude() {
         "a gpt-* 429 must not switch the backend"
     );
 }
+
+fn roamgate_fixture() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("accounts/claude/work")).unwrap();
+    std::fs::create_dir_all(root.path().join("accounts/claude/personal")).unwrap();
+    std::fs::write(
+        root.path().join("settings.json"),
+        json!({
+            "profiles": {
+                "list": [
+                    {"name": "Work", "agent": "claude", "account": {"id": "work"}},
+                    {"name": "Personal", "agent": "claude", "account": {"id": "personal"}}
+                ],
+                "chain": {"accounts": ["Work", "Personal"], "auto_switch": true}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("accounts/own.json"),
+        r#"{"claude":{"profile":"Work"}}"#,
+    )
+    .unwrap();
+    for (id, token) in [("work", "work-token"), ("personal", "personal-token")] {
+        std::fs::write(
+            root.path()
+                .join(format!("accounts/claude/{id}/.credentials.json")),
+            json!({
+                "claudeAiOauth": {"accessToken": token, "expiresAt": 4102444800000_i64}
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    root
+}
+
+async fn forward_roamgate(upstream: &ClaudeUpstream, headers: &HeaderMap, count: bool) -> Response {
+    claude_code_proxy::backend::forward(
+        upstream,
+        count,
+        claude_code_proxy::backend::ForwardRequest {
+            req_id: "roamgate-test",
+            model: Some("claude-sonnet-4-5"),
+            headers,
+            query: None,
+            body: Bytes::from_static(CLAUDE_MODEL_BODY.as_bytes()),
+            restore_model: None,
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn roamgate_follows_account_switches_and_token_refresh() {
+    let root = roamgate_fixture();
+    let (base, recorded) = start_mock().await;
+    let upstream = ClaudeUpstream::from_base_url(Some(&base))
+        .unwrap()
+        .with_roamgate(root.path().to_owned())
+        .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", "Bearer local-proxy".parse().unwrap());
+    headers.insert("x-api-key", "local-proxy".parse().unwrap());
+    headers.insert("anthropic-beta", "existing-beta".parse().unwrap());
+    assert_eq!(
+        forward_roamgate(&upstream, &headers, false).await.status(),
+        StatusCode::OK
+    );
+    std::fs::write(
+        root.path().join("accounts/own.json"),
+        r#"{"claude":{"profile":"Personal"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        forward_roamgate(&upstream, &headers, true).await.status(),
+        StatusCode::OK
+    );
+    std::fs::write(
+        root.path()
+            .join("accounts/claude/personal/.credentials.json"),
+        json!({
+            "claudeAiOauth": {"accessToken": "refreshed-token", "expiresAt": 4102444800000_i64}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        forward_roamgate(&upstream, &HeaderMap::new(), false)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let requests = recorded.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    for (request, token) in requests
+        .iter()
+        .zip(["work-token", "personal-token", "refreshed-token"])
+    {
+        assert_eq!(request.headers["authorization"], format!("Bearer {token}"));
+        assert!(!request.headers.contains_key("x-api-key"));
+        assert_eq!(request.headers["anthropic-version"], "2023-06-01");
+        assert_eq!(request.body, CLAUDE_MODEL_BODY);
+    }
+    assert_eq!(
+        requests[0].headers["anthropic-beta"],
+        "existing-beta,oauth-2025-04-20"
+    );
+    assert_eq!(requests[1].path_and_query, "/v1/messages/count_tokens");
+}
+
+#[tokio::test]
+async fn roamgate_preserves_client_auth_without_reading_account_files() {
+    let (base, recorded) = start_mock().await;
+    let upstream = ClaudeUpstream::from_base_url(Some(&base))
+        .unwrap()
+        .with_roamgate(std::path::PathBuf::from("/nonexistent-roamgate"))
+        .unwrap();
+    for (name, value) in [
+        ("authorization", "Bearer client-token"),
+        ("x-api-key", "client-key"),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(name, value.parse().unwrap());
+        assert_eq!(
+            forward_roamgate(&upstream, &headers, false).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            recorded.lock().unwrap().last().unwrap().headers[name],
+            value
+        );
+    }
+}
+
+#[tokio::test]
+async fn roamgate_rejects_expired_missing_and_invalid_account_state() {
+    let root = roamgate_fixture();
+    let (base, recorded) = start_mock().await;
+    let upstream = ClaudeUpstream::from_base_url(Some(&base))
+        .unwrap()
+        .with_roamgate(root.path().to_owned())
+        .unwrap();
+    let credentials = root.path().join("accounts/claude/work/.credentials.json");
+    for oauth in [
+        json!({"accessToken": "secret-token", "expiresAt": 1}),
+        json!({"expiresAt": 4102444800000_i64}),
+        json!({"accessToken": "secret-token\n", "expiresAt": 4102444800000_i64}),
+    ] {
+        std::fs::write(&credentials, json!({"claudeAiOauth": oauth}).to_string()).unwrap();
+        let response = forward_roamgate(&upstream, &HeaderMap::new(), false).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(!body_text(response).await.contains("secret-token"));
+    }
+    std::fs::write(
+        root.path().join("settings.json"),
+        json!({"profiles":{"list":[
+            {"name":"Work", "agent":"claude", "account":{"id":"../work"}}
+        ]}})
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        forward_roamgate(&upstream, &HeaderMap::new(), false)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    std::fs::remove_file(root.path().join("accounts/own.json")).unwrap();
+    assert_eq!(
+        forward_roamgate(&upstream, &HeaderMap::new(), false)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(recorded.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn codex_429_can_use_roamgate_without_client_credentials() {
+    let root = roamgate_fixture();
+    let (base, recorded) = start_mock().await;
+    let registry = Arc::new(Registry::from_providers(
+        AliasProvider::Codex,
+        [Arc::new(FixedCodex {
+            status: StatusCode::TOO_MANY_REQUESTS,
+        }) as Arc<dyn Provider>],
+    ));
+    let settings = BackendSettings {
+        order: BackendOrder::new(vec![Backend::Codex, Backend::Claude]).unwrap(),
+        failover: FailoverPolicy {
+            on_429: true,
+            retry_codex_after_secs: None,
+        },
+        upstream: ClaudeUpstream::from_base_url(Some(&base))
+            .unwrap()
+            .with_roamgate(root.path().to_owned())
+            .unwrap(),
+        upstreams: Default::default(),
+    };
+    let router = app_with_backend_settings(registry, None, AppFeatures::default(), settings);
+    let response = router.oneshot(messages_request(&[])).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        recorded.lock().unwrap()[0].headers["authorization"],
+        "Bearer work-token"
+    );
+}
+
+#[tokio::test]
+async fn roamgate_selected_account_id_without_profile_entry() {
+    let root = roamgate_fixture();
+    std::fs::write(
+        root.path().join("settings.json"),
+        r#"{"profiles":{"list":[]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("accounts/own.json"),
+        r#"{"claude":{"profile":"work"}}"#,
+    )
+    .unwrap();
+    let (base, recorded) = start_mock().await;
+    let upstream = ClaudeUpstream::from_base_url(Some(&base))
+        .unwrap()
+        .with_roamgate(root.path().to_owned())
+        .unwrap();
+    assert_eq!(
+        forward_roamgate(&upstream, &HeaderMap::new(), false)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        recorded.lock().unwrap()[0].headers["authorization"],
+        "Bearer work-token"
+    );
+    std::fs::write(
+        root.path().join("accounts/own.json"),
+        r#"{"claude":{"profile":"../work"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        forward_roamgate(&upstream, &HeaderMap::new(), false)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+}

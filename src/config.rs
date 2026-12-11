@@ -48,6 +48,7 @@ struct FileConfig {
     pub grok: Option<GrokConfig>,
     pub opencode: Option<OpenCodeConfig>,
     pub backends: Option<Vec<String>>,
+    pub claude_roamgate_dir: Option<serde_json::Value>,
     /// Raw JSON so a wrongly typed value is rejected at startup instead of
     /// dropping the whole file.
     pub failover_on_429: Option<serde_json::Value>,
@@ -251,6 +252,21 @@ pub fn file_failover_in(config_dir: &Path) -> FileFailover {
 /// Raw `upstreams` value from `config.json` in `config_dir`.
 pub fn file_upstreams_in(config_dir: &Path) -> Option<serde_json::Value> {
     read_file_config(config_dir).and_then(|file| file.upstreams)
+}
+
+pub fn file_claude_roamgate_dir_in(config_dir: &Path) -> Result<Option<PathBuf>, String> {
+    let Some(value) = read_file_config(config_dir).and_then(|file| file.claude_roamgate_dir) else {
+        return Ok(None);
+    };
+    let raw = value
+        .as_str()
+        .filter(|raw| !raw.trim().is_empty())
+        .ok_or("claude_roamgate_dir must be a non-empty absolute path")?;
+    let path = PathBuf::from(raw);
+    if !path.is_absolute() {
+        return Err("claude_roamgate_dir must be an absolute path (expand ~ first)".into());
+    }
+    Ok(Some(path))
 }
 
 pub fn config_path() -> PathBuf {
@@ -1140,6 +1156,45 @@ mod tests {
     use std::sync::Mutex;
 
     static ENV_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+
+    #[test]
+    fn roamgate_directory_config() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(file_claude_roamgate_dir_in(dir.path()).unwrap(), None);
+        let root = dir.path().join("roamgate");
+        fs::write(
+            dir.path().join("config.json"),
+            serde_json::json!({
+                "claude_roamgate_dir": root
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(file_claude_roamgate_dir_in(dir.path()).unwrap(), Some(root));
+        for value in [
+            serde_json::json!(""),
+            serde_json::json!("~/roamgate"),
+            serde_json::json!("relative"),
+            serde_json::json!(false),
+            serde_json::json!(42),
+        ] {
+            fs::write(
+                dir.path().join("config.json"),
+                serde_json::json!({
+                    "claude_roamgate_dir": value
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert!(file_claude_roamgate_dir_in(dir.path()).is_err());
+        }
+        fs::write(
+            dir.path().join("config.json"),
+            r#"{"claude_roamgate_dir":null}"#,
+        )
+        .unwrap();
+        assert_eq!(file_claude_roamgate_dir_in(dir.path()).unwrap(), None);
+    }
 
     /// Clears the environment knobs the config accessors read and points the
     /// config dir at `config`, so neither the developer's shell nor their real

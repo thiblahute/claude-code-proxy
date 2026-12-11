@@ -2197,7 +2197,7 @@ async fn dispatch_request(
     if !count_tokens
         && claude_model
         && response.status() == StatusCode::TOO_MANY_REQUESTS
-        && backend::has_passthrough_credentials(&headers)
+        && state.claude.has_credentials(&headers)
     {
         let retry_after = response
             .headers()

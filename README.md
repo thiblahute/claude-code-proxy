@@ -105,6 +105,30 @@ The opt-in Images API returns base64 image data and consumes the signed-in accou
 Run `claude-code-proxy models` for the current catalog or
 `claude-code-proxy models --full` for every dynamic Cursor alias.
 
+For Claude authentication through Roamgate, add these settings to the proxy's
+`config.json` (use your absolute Roamgate data directory):
+
+```json
+{
+  "backends": ["claude"],
+  "claude_roamgate_dir": "/home/you/.config/roamgate"
+}
+```
+
+Omit `claude_roamgate_dir` or set it to `null` to disable this integration.
+Select a Claude account for your own sign-in in Roamgate. The proxy follows
+`accounts/own.json`, including Roamgate's automatic chain switches, and re-reads
+that account's token on each request. On macOS, when the account has no credential
+file, it reads the account's namespaced Keychain item shared by Roamgate from the
+desktop. The login Keychain must be unlocked and permit `/usr/bin/security` to
+read that item. No clauth credentials are used.
+Keep Roamgate running to refresh tokens and manage the chain; the proxy does not
+refresh tokens or independently switch accounts on a 429.
+Requests without credentials or using the `local-proxy` placeholder use this
+account; other client credentials pass through unchanged. This applies to both
+messages and token counting. Leave `CCP_CLAUDE_BASE_URL` unset to send these
+credentials to Anthropic. Live subscription compatibility is not guaranteed.
+
 An additional **experimental, default-off native Antigravity adapter** supports
 `antigravity/gemini-4-argon-low`, `antigravity/gemini-4-argon-medium`,
 `antigravity/gemini-4-argon-high`, `antigravity/claude-opus-5-5-low`,
