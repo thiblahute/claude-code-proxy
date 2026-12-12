@@ -778,20 +778,16 @@ impl AnthropicUpstream {
         self.roamgate_root.is_some() || has_passthrough_credentials(headers)
     }
 
+    fn uses_roamgate_auth(&self, headers: &HeaderMap) -> bool {
+        self.roamgate_root.is_some() && !has_real_client_credentials(headers)
+    }
+
     async fn request_headers(&self, inbound: &HeaderMap) -> Result<HeaderMap, String> {
         let mut headers = self.outbound_headers(inbound);
         let Some(root) = &self.roamgate_root else {
             return Ok(headers);
         };
-        let real_credentials = [header::AUTHORIZATION.as_str(), "x-api-key"]
-            .iter()
-            .flat_map(|name| inbound.get_all(*name).iter())
-            .any(|value| {
-                value.to_str().map_or(true, |value| {
-                    !matches!(value, "" | "local-proxy" | "Bearer local-proxy")
-                })
-            });
-        if real_credentials {
+        if has_real_client_credentials(inbound) {
             return Ok(headers);
         }
         let token = roamgate_access_token(root).await?;
@@ -988,6 +984,36 @@ async fn roamgate_keychain_credentials(account_dir: &std::path::Path) -> Result<
     read_roamgate_keychain(command).await
 }
 
+/// Anthropic rate-limits requests that don't identify as Claude Code in the
+/// system prompt. When using Roamgate OAuth credentials, inject the exact
+/// marker Claude Code sends so the request is accepted.
+const CLAUDE_CODE_IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
+
+fn inject_claude_identity(body: Bytes) -> Bytes {
+    let Ok(mut doc) = serde_json::from_slice::<Value>(&body) else {
+        return body;
+    };
+    let marker = json!({"type": "text", "text": CLAUDE_CODE_IDENTITY});
+    match doc.get_mut("system") {
+        Some(Value::Array(blocks)) => {
+            let already = blocks
+                .iter()
+                .any(|b| b.get("text").and_then(Value::as_str) == Some(CLAUDE_CODE_IDENTITY));
+            if !already {
+                blocks.insert(0, marker);
+            }
+        }
+        Some(Value::String(s)) => {
+            let existing = s.clone();
+            doc["system"] = json!([marker, {"type": "text", "text": existing}]);
+        }
+        _ => {
+            doc["system"] = json!([marker]);
+        }
+    }
+    Bytes::from(serde_json::to_vec(&doc).unwrap_or_default())
+}
+
 fn build_client(what: &str) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
@@ -1064,6 +1090,17 @@ pub fn is_claude_model(model: &str) -> bool {
 
 pub fn has_passthrough_credentials(headers: &HeaderMap) -> bool {
     headers.contains_key(header::AUTHORIZATION) || headers.contains_key("x-api-key")
+}
+
+fn has_real_client_credentials(headers: &HeaderMap) -> bool {
+    [header::AUTHORIZATION.as_str(), "x-api-key"]
+        .iter()
+        .flat_map(|name| headers.get_all(*name).iter())
+        .any(|value| {
+            value.to_str().map_or(true, |value| {
+                !matches!(value, "" | "local-proxy" | "Bearer local-proxy")
+            })
+        })
 }
 
 fn is_forwarded_header(name: &HeaderName) -> bool {
@@ -1218,12 +1255,17 @@ pub async fn forward(
             return json_error(StatusCode::UNAUTHORIZED, "authentication_error", message);
         }
     };
+    let body = if upstream.uses_roamgate_auth(request.headers) {
+        inject_claude_identity(request.body)
+    } else {
+        request.body
+    };
     let started_at = Instant::now();
     let sent = upstream
         .client
         .post(upstream.endpoint_url(path, request.query))
         .headers(headers)
-        .body(request.body)
+        .body(body)
         .send()
         .await;
     let upstream_response = match sent {

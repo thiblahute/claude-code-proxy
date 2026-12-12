@@ -1331,7 +1331,15 @@ async fn roamgate_follows_account_switches_and_token_refresh() {
         assert_eq!(request.headers["authorization"], format!("Bearer {token}"));
         assert!(!request.headers.contains_key("x-api-key"));
         assert_eq!(request.headers["anthropic-version"], "2023-06-01");
-        assert_eq!(request.body, CLAUDE_MODEL_BODY);
+        let forwarded: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(
+            forwarded["system"][0]["text"],
+            "You are Claude Code, Anthropic's official CLI for Claude."
+        );
+        assert_eq!(
+            forwarded["messages"],
+            serde_json::from_str::<Value>(CLAUDE_MODEL_BODY).unwrap()["messages"]
+        );
     }
     assert_eq!(
         requests[0].headers["anthropic-beta"],
